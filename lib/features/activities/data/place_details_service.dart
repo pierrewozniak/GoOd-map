@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import '../../../core/config/google_places_config.dart';
 import '../domain/activity.dart';
+import '../domain/opening_hours.dart';
 
 class PlaceDetails {
   const PlaceDetails({
@@ -124,23 +125,90 @@ class GooglePlaceDetailsService implements PlaceDetailsService {
   }
 }
 
-/// Repli gratuit : données OpenStreetMap déjà chargées + photo Wikipédia.
+/// Repli gratuit : OpenStreetMap (déjà chargé), Wikipédia et Nominatim.
 class OsmPlaceDetailsService implements PlaceDetailsService {
-  OsmPlaceDetailsService({http.Client? client})
-      : _client = client ?? http.Client();
+  OsmPlaceDetailsService({http.Client? client, DateTime Function()? clock})
+      : _client = client ?? http.Client(),
+        _clock = clock ?? DateTime.now;
 
   final http.Client _client;
+  final DateTime Function() _clock;
 
   @override
   Future<PlaceDetails> fetch(Activity activity) async {
+    final knownAddress = [activity.address, activity.city]
+        .where((part) => part.isNotEmpty)
+        .join(', ');
+
+    final results = await Future.wait([
+      knownAddress.isNotEmpty
+          ? Future<String?>.value(knownAddress)
+          : _reverseGeocode(activity),
+      activity.imageUrl != null
+          ? Future<String?>.value(activity.imageUrl)
+          : _photo(activity),
+    ]);
+
     return PlaceDetails(
-      address: [activity.address, activity.city]
-          .where((part) => part.isNotEmpty)
-          .join(', '),
+      address: results[0],
       phone: activity.phone,
+      openNow: OpeningHours.isOpenNow(activity.openingHours, _clock()),
       openingHours: activity.openingHours,
-      photoUrl: activity.imageUrl ?? await _wikipediaPhoto(activity.wikipedia),
+      photoUrl: results[1],
     );
+  }
+
+  Future<dynamic> _getJson(Uri uri) async {
+    try {
+      final response = await _client.get(uri).timeout(
+            const Duration(seconds: 8),
+          );
+
+      if (response.statusCode != 200) {
+        return null;
+      }
+
+      return jsonDecode(utf8.decode(response.bodyBytes));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Adresse déduite de la position quand OpenStreetMap n'en renseigne pas.
+  Future<String?> _reverseGeocode(Activity activity) async {
+    final json = await _getJson(
+      Uri.https('nominatim.openstreetmap.org', '/reverse', {
+        'lat': '${activity.latitude}',
+        'lon': '${activity.longitude}',
+        'format': 'jsonv2',
+        'zoom': '18',
+        'accept-language': 'fr',
+      }),
+    );
+
+    final address = (json as Map<String, dynamic>?)?['address']
+        as Map<String, dynamic>?;
+
+    if (address == null) {
+      return null;
+    }
+
+    final street = [address['house_number'], address['road']]
+        .whereType<String>()
+        .join(' ');
+    final city = [
+      address['postcode'],
+      address['city'] ?? address['town'] ?? address['village'],
+    ].whereType<String>().join(' ');
+
+    final result = [street, city].where((part) => part.isNotEmpty).join(', ');
+    return result.isEmpty ? null : result;
+  }
+
+  Future<String?> _photo(Activity activity) async {
+    final tagged = await _wikipediaPhoto(activity.wikipedia);
+
+    return tagged ?? await _wikipediaPhotoByName(activity.name);
   }
 
   Future<String?> _wikipediaPhoto(String? reference) async {
@@ -152,28 +220,64 @@ class OsmPlaceDetailsService implements PlaceDetailsService {
     final language = reference.substring(0, separator);
     final title = reference.substring(separator + 1).replaceAll(' ', '_');
 
-    try {
-      final response = await _client
-          .get(
-            Uri.https(
-              '$language.wikipedia.org',
-              '/api/rest_v1/page/summary/${Uri.encodeComponent(title)}',
-            ),
-          )
-          .timeout(const Duration(seconds: 8));
+    final json = await _getJson(
+      Uri.https(
+        '$language.wikipedia.org',
+        '/api/rest_v1/page/summary/${Uri.encodeComponent(title)}',
+      ),
+    );
 
-      if (response.statusCode != 200) {
-        return null;
-      }
+    return ((json as Map<String, dynamic>?)?['thumbnail']
+        as Map<String, dynamic>?)?['source'] as String?;
+  }
 
-      final json = jsonDecode(utf8.decode(response.bodyBytes))
-          as Map<String, dynamic>;
+  /// Cherche une page Wikipédia dont le titre correspond au nom du lieu.
+  Future<String?> _wikipediaPhotoByName(String name) async {
+    final json = await _getJson(
+      Uri.https('fr.wikipedia.org', '/w/api.php', {
+        'action': 'query',
+        'generator': 'search',
+        'gsrsearch': name,
+        'gsrlimit': '3',
+        'prop': 'pageimages',
+        'piprop': 'thumbnail',
+        'pithumbsize': '480',
+        'format': 'json',
+        'origin': '*',
+      }),
+    );
 
-      return (json['thumbnail'] as Map<String, dynamic>?)?['source']
-          as String?;
-    } catch (_) {
+    final pages = ((json as Map<String, dynamic>?)?['query']
+            as Map<String, dynamic>?)?['pages'] as Map<String, dynamic>?;
+
+    if (pages == null) {
       return null;
     }
+
+    final wanted = _normalize(name);
+    final candidates = pages.values
+        .cast<Map<String, dynamic>>()
+        .toList()
+      ..sort((a, b) => (a['index'] as int).compareTo(b['index'] as int));
+
+    for (final page in candidates) {
+      final title = _normalize(page['title'] as String);
+      final thumbnail = (page['thumbnail'] as Map<String, dynamic>?)?['source'];
+
+      if (thumbnail is String && (title.contains(wanted) || wanted.contains(title))) {
+        return thumbnail;
+      }
+    }
+
+    return null;
+  }
+
+  static String _normalize(String value) {
+    return value
+        .toLowerCase()
+        .replaceAll(RegExp(r'[’`´]'), "'")
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
   }
 }
 
