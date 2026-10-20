@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import '../../../core/config/map_config.dart';
 import '../../../core/services/location_service.dart';
+import '../../activities/data/place_details_service.dart';
 import '../../activities/domain/activity.dart';
 
 class MapPage extends StatefulWidget {
@@ -24,11 +26,21 @@ class MapPage extends StatefulWidget {
 }
 
 class _MapPageState extends State<MapPage> {
+  static const _hoverRadiusPx = 18.0;
+  static const _hoverCardWidth = 280.0;
+  static const _hoverCardEstimatedHeight = 300.0;
+
   final LocationService _locationService = LocationService();
+  final PlaceDetailsService _detailsService = PlaceDetailsService.create();
   final Map<String, Activity> _activityByCircleId = {};
+  final Map<String, Future<PlaceDetails?>> _detailsCache = {};
 
   MapLibreMapController? _mapController;
   Circle? _userCircle;
+
+  Activity? _hoveredActivity;
+  Offset _hoverAnchor = Offset.zero;
+  bool _isProjecting = false;
 
   bool _styleLoaded = false;
   bool _isLocating = false;
@@ -39,11 +51,69 @@ class _MapPageState extends State<MapPage> {
   void _onMapCreated(MapLibreMapController controller) {
     _mapController = controller;
     controller.onCircleTapped.add(_onCircleTapped);
+    controller.onMapMouseMove.add(_onMouseMove);
   }
 
   Future<void> _onStyleLoaded() async {
     _styleLoaded = true;
     await _showActivities();
+  }
+
+  /// Repère le lieu le plus proche du curseur (dans un rayon de quelques
+  /// pixels) pour afficher sa fenêtre d'informations.
+  Future<void> _onMouseMove(math.Point<double> cursor, LatLng _) async {
+    final controller = _mapController;
+
+    if (controller == null || !_hasResults || _isProjecting) {
+      return;
+    }
+
+    _isProjecting = true;
+
+    try {
+      final points = await controller.toScreenLocationBatch([
+        for (final activity in widget.activities)
+          LatLng(activity.latitude, activity.longitude),
+      ]);
+
+      Activity? nearest;
+      var nearestPoint = Offset.zero;
+      var nearestDistance = _hoverRadiusPx;
+
+      for (var i = 0; i < points.length; i++) {
+        final x = points[i].x.toDouble();
+        final y = points[i].y.toDouble();
+        final distance = math.sqrt(
+          math.pow(x - cursor.x, 2) + math.pow(y - cursor.y, 2),
+        );
+
+        if (distance < nearestDistance) {
+          nearestDistance = distance;
+          nearest = widget.activities[i];
+          nearestPoint = Offset(x, y);
+        }
+      }
+
+      if (!mounted || nearest?.id == _hoveredActivity?.id) {
+        return;
+      }
+
+      setState(() {
+        _hoveredActivity = nearest;
+        _hoverAnchor = nearestPoint;
+      });
+    } finally {
+      _isProjecting = false;
+    }
+  }
+
+  Future<PlaceDetails?> _detailsFor(Activity activity) {
+    return _detailsCache.putIfAbsent(
+      activity.id,
+      () => _detailsService
+          .fetch(activity)
+          .then<PlaceDetails?>((details) => details, onError: (_) => null),
+    );
   }
 
   Future<void> _showActivities() async {
@@ -240,10 +310,45 @@ class _MapPageState extends State<MapPage> {
         .showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Widget _buildHoverCard(Activity activity) {
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: LayoutBuilder(
+          builder: (context, box) {
+            var left = _hoverAnchor.dx + 16;
+
+            if (left + _hoverCardWidth > box.maxWidth - 8) {
+              left = _hoverAnchor.dx - _hoverCardWidth - 16;
+            }
+
+            final maxLeft = math.max(8.0, box.maxWidth - _hoverCardWidth - 8);
+            final maxTop =
+                math.max(8.0, box.maxHeight - _hoverCardEstimatedHeight - 8);
+
+            return Stack(
+              children: [
+                Positioned(
+                  left: left.clamp(8.0, maxLeft),
+                  top: (_hoverAnchor.dy - 40).clamp(8.0, maxTop),
+                  width: _hoverCardWidth,
+                  child: _HoverCard(
+                    activity: activity,
+                    details: _detailsFor(activity),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final center = widget.searchCenter ??
         const LatLng(MapConfig.lilleLatitude, MapConfig.lilleLongitude);
+    final hovered = _hoveredActivity;
 
     return Scaffold(
       appBar: AppBar(
@@ -261,17 +366,22 @@ class _MapPageState extends State<MapPage> {
             ),
         ],
       ),
-      body: Semantics(
-        label: 'Carte des activités',
-        child: MapLibreMap(
-          styleString: MapConfig.styleUrl,
-          initialCameraPosition: CameraPosition(
-            target: center,
-            zoom: MapConfig.initialZoom,
+      body: Stack(
+        children: [
+          Semantics(
+            label: 'Carte des activités',
+            child: MapLibreMap(
+              styleString: MapConfig.styleUrl,
+              initialCameraPosition: CameraPosition(
+                target: center,
+                zoom: MapConfig.initialZoom,
+              ),
+              onMapCreated: _onMapCreated,
+              onStyleLoadedCallback: _onStyleLoaded,
+            ),
           ),
-          onMapCreated: _onMapCreated,
-          onStyleLoadedCallback: _onStyleLoaded,
-        ),
+          if (hovered != null) _buildHoverCard(hovered),
+        ],
       ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _isLocating ? null : _useCurrentLocation,
@@ -300,6 +410,155 @@ String _subtitle(Activity activity) {
   ];
 
   return parts.join(' · ');
+}
+
+/// Fenêtre affichée au survol d'un lieu : photo, adresse, téléphone, horaires.
+class _HoverCard extends StatelessWidget {
+  const _HoverCard({required this.activity, required this.details});
+
+  final Activity activity;
+  final Future<PlaceDetails?> details;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+
+    return Material(
+      elevation: 6,
+      borderRadius: BorderRadius.circular(12),
+      clipBehavior: Clip.antiAlias,
+      child: FutureBuilder<PlaceDetails?>(
+        future: details,
+        builder: (context, snapshot) {
+          final loading = snapshot.connectionState != ConnectionState.done;
+          final data = snapshot.data;
+          final photoUrl = data?.photoUrl;
+
+          final detailedAddress = data?.address;
+          final address = detailedAddress != null && detailedAddress.isNotEmpty
+              ? detailedAddress
+              : [activity.address, activity.city]
+                  .where((part) => part.isNotEmpty)
+                  .join(', ');
+          final phone = data?.phone ?? activity.phone;
+
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (photoUrl != null)
+                Image.network(
+                  photoUrl,
+                  height: 150,
+                  width: double.infinity,
+                  fit: BoxFit.cover,
+                  errorBuilder: (context, error, stackTrace) =>
+                      const SizedBox.shrink(),
+                  loadingBuilder: (context, child, progress) => progress == null
+                      ? child
+                      : const SizedBox(
+                          height: 150,
+                          child: Center(child: CircularProgressIndicator()),
+                        ),
+                ),
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(activity.name, style: textTheme.titleMedium),
+                    const SizedBox(height: 8),
+                    _InfoRow(
+                      icon: Icons.place_outlined,
+                      text: address.isNotEmpty
+                          ? address
+                          : 'Adresse non renseignée',
+                    ),
+                    _InfoRow(
+                      icon: Icons.phone_outlined,
+                      text: phone ?? 'Téléphone non renseigné',
+                    ),
+                    if (loading)
+                      const _InfoRow(
+                        icon: Icons.schedule,
+                        text: 'Chargement des horaires…',
+                      )
+                    else
+                      _OpeningRow(
+                        openNow: data?.openNow,
+                        hours: data?.openingHours ?? activity.openingHours,
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _InfoRow extends StatelessWidget {
+  const _InfoRow({required this.icon, required this.text, this.color});
+
+  final IconData icon;
+  final String text;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 18, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: color == null
+                  ? null
+                  : TextStyle(color: color, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _OpeningRow extends StatelessWidget {
+  const _OpeningRow({required this.openNow, required this.hours});
+
+  final bool? openNow;
+  final String? hours;
+
+  @override
+  Widget build(BuildContext context) {
+    if (openNow == true) {
+      return _InfoRow(
+        icon: Icons.schedule,
+        text: 'Ouvert maintenant',
+        color: Colors.green.shade700,
+      );
+    }
+
+    if (openNow == false) {
+      return _InfoRow(
+        icon: Icons.schedule,
+        text: 'Fermé actuellement',
+        color: Colors.red.shade700,
+      );
+    }
+
+    return _InfoRow(
+      icon: Icons.schedule,
+      text: hours != null ? 'Horaires : $hours' : 'Horaires non renseignés',
+    );
+  }
 }
 
 class _ActivityDetails extends StatelessWidget {

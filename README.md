@@ -37,3 +37,10 @@ La clé `anon` est publique par conception ; la sécurité repose sur les règle
 - Un résultat doit couvrir **tous** les besoins d'accessibilité cochés et **au moins un** centre d'intérêt.
 - Avec OpenStreetMap, l'accessibilité est déduite des tags `wheelchair`, `tactile_paving` et `hearing_loop`. Seuls les besoins « Fauteuil roulant », « Mobilité réduite » et « Difficulté à marcher » filtrent réellement (via `wheelchair`) ; les autres besoins sont affichés dans la fiche quand l'information existe, mais ne filtrent pas, les données OSM étant trop rares.
 - Les données d'exemple (`SampleActivityRepository`) ne servent plus qu'aux tests.
+
+## Fenêtre au survol d'un lieu
+
+Au survol d'un marqueur, une fenêtre affiche la photo, l'adresse, le téléphone et les horaires.
+
+- **Sans clé** : données OpenStreetMap (adresse, téléphone, horaires en texte) et photo Wikipédia/Wikimedia quand le lieu en a une.
+- **Avec Google Places** (adresse, téléphone, **ouvert/fermé** en direct, photo Google) : activer *Places API (New)* dans Google Cloud (facturation requise, quota gratuit mensuel), créer une clé restreinte à votre domaine, puis ajouter `--dart-define=GOOGLE_PLACES_API_KEY=...` au lancement.

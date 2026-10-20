@@ -207,6 +207,10 @@ class OverpassActivityRepository implements ActivityRepository {
           categories: _categoriesFor(tags, name, criteria.categories),
           accessibility: _accessibilityFor(tags),
           website: (tags['website'] ?? tags['contact:website']) as String?,
+          phone: (tags['phone'] ?? tags['contact:phone']) as String?,
+          openingHours: tags['opening_hours'] as String?,
+          wikipedia: tags['wikipedia'] as String?,
+          imageUrl: _imageUrl(tags),
           distanceKm: SampleActivityRepository.distanceKm(
             criteria.latitude,
             criteria.longitude,
@@ -219,6 +223,23 @@ class OverpassActivityRepository implements ActivityRepository {
 
     activities.sort((a, b) => a.distanceKm!.compareTo(b.distanceKm!));
     return activities;
+  }
+
+  static String? _imageUrl(Map<String, dynamic> tags) {
+    final image = tags['image'] as String?;
+
+    if (image != null && image.startsWith('https://')) {
+      return image;
+    }
+
+    final commons = tags['wikimedia_commons'] as String?;
+
+    if (commons != null && commons.startsWith('File:')) {
+      return 'https://commons.wikimedia.org/wiki/Special:FilePath/'
+          '${Uri.encodeComponent(commons.substring(5))}?width=480';
+    }
+
+    return null;
   }
 
   static List<String> _categoriesFor(

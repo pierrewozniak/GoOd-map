@@ -11,6 +11,10 @@ class Activity {
     this.accessibility = const [],
     this.website,
     this.distanceKm,
+    this.phone,
+    this.openingHours,
+    this.wikipedia,
+    this.imageUrl,
   });
 
   final String id;
@@ -24,6 +28,12 @@ class Activity {
   final List<String> accessibility;
   final String? website;
   final double? distanceKm;
+  final String? phone;
+  final String? openingHours;
+
+  /// Référence Wikipedia au format OSM, ex. « fr:Palais des Beaux-Arts de Lille ».
+  final String? wikipedia;
+  final String? imageUrl;
 
   factory Activity.fromJson(Map<String, dynamic> json) {
     return Activity(
@@ -39,6 +49,10 @@ class Activity {
           List<String>.from(json['accessibility'] as List? ?? const []),
       website: json['website'] as String?,
       distanceKm: (json['distance_km'] as num?)?.toDouble(),
+      phone: json['phone'] as String?,
+      openingHours: json['opening_hours'] as String?,
+      wikipedia: json['wikipedia'] as String?,
+      imageUrl: json['image_url'] as String?,
     );
   }
 
@@ -55,6 +69,10 @@ class Activity {
       accessibility: accessibility,
       website: website,
       distanceKm: distanceKm,
+      phone: phone,
+      openingHours: openingHours,
+      wikipedia: wikipedia,
+      imageUrl: imageUrl,
     );
   }
 }
