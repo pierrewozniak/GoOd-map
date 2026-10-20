@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -12,10 +13,15 @@ class OverpassActivityRepository implements ActivityRepository {
   OverpassActivityRepository({http.Client? client})
       : _client = client ?? http.Client();
 
+  /// Serveurs publics interrogés en parallèle : ils sont régulièrement
+  /// saturés, lents ou limités à certaines origines.
   static const _endpoints = <String>[
     'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
     'https://overpass.openstreetmap.fr/api/interpreter',
   ];
+
+  static const _timeout = Duration(seconds: 60);
   static const _maxResults = 60;
 
   /// Centre d'intérêt -> tags OpenStreetMap correspondants.
@@ -73,26 +79,44 @@ class OverpassActivityRepository implements ActivityRepository {
   Future<List<Activity>> search(SearchCriteria criteria) async {
     final query = buildQuery(criteria);
 
-    for (final endpoint in _endpoints) {
-      try {
-        final response = await _client
-            .post(Uri.parse(endpoint), body: {'data': query})
-            .timeout(const Duration(seconds: 30));
+    // La première réponse valide l'emporte ; on n'échoue que si toutes échouent.
+    final result = Completer<List<Activity>>();
+    var remaining = _endpoints.length;
 
-        if (response.statusCode != 200) {
-          continue;
-        }
-
-        final json = jsonDecode(utf8.decode(response.bodyBytes))
-            as Map<String, dynamic>;
-
-        return parse(json['elements'] as List<dynamic>, criteria);
-      } catch (_) {
-        // Serveur saturé ou injoignable : on essaie le suivant.
+    void fail() {
+      if (--remaining == 0 && !result.isCompleted) {
+        result.completeError(const ActivitySearchException());
       }
     }
 
-    throw const ActivitySearchException();
+    for (final endpoint in _endpoints) {
+      _query(endpoint, query, criteria).then((activities) {
+        if (!result.isCompleted) {
+          result.complete(activities);
+        }
+      }, onError: (_) => fail());
+    }
+
+    return result.future;
+  }
+
+  Future<List<Activity>> _query(
+    String endpoint,
+    String query,
+    SearchCriteria criteria,
+  ) async {
+    final response = await _client
+        .post(Uri.parse(endpoint), body: {'data': query})
+        .timeout(_timeout);
+
+    if (response.statusCode != 200) {
+      throw const ActivitySearchException();
+    }
+
+    final json =
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+
+    return parse(json['elements'] as List<dynamic>, criteria);
   }
 
   static String buildQuery(SearchCriteria criteria) {
