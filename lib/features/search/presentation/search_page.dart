@@ -2,7 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:maplibre_gl/maplibre_gl.dart';
+
+import '../../../core/services/geocoding_service.dart';
 import '../../../core/services/location_service.dart';
+import '../../activities/data/activity_repository.dart';
+import '../../activities/domain/search_criteria.dart';
 import '../../map/presentation/map_page.dart';
 
 class SearchPage extends StatefulWidget {
@@ -43,6 +48,8 @@ class _SearchPageState extends State<SearchPage> {
   final _customAccessibilityController = TextEditingController();
   final _customInterestsController = TextEditingController();
   final _locationService = LocationService();
+  final _geocodingService = GeocodingService();
+  final ActivityRepository _repository = ActivityRepository.create();
 
   final Set<String> _selectedAccessibility = {};
   final Set<String> _selectedInterests = {};
@@ -51,6 +58,7 @@ class _SearchPageState extends State<SearchPage> {
   double? _longitude;
   int _radiusKm = 10;
   bool _isLocating = false;
+  bool _isSearching = false;
 
   bool get _hasCurrentLocation => _latitude != null && _longitude != null;
 
@@ -115,22 +123,98 @@ class _SearchPageState extends State<SearchPage> {
     });
   }
 
-  void _submit() {
+  List<String> get _interests => [
+        ..._selectedInterests,
+        ..._customInterestsController.text
+            .split(',')
+            .map((interest) => interest.trim())
+            .where((interest) => interest.isNotEmpty),
+      ];
+
+  Future<void> _submit() async {
+    if (_isSearching) {
+      return;
+    }
+
     final formIsValid = _formKey.currentState?.validate() ?? false;
 
     if (!formIsValid) {
       return;
     }
 
-    final hasFreeInterest = _customInterestsController.text.trim().isNotEmpty;
-    if (_selectedInterests.isEmpty && !hasFreeInterest) {
+    if (_interests.isEmpty) {
       _showMessage('Indiquez au moins un centre d’intérêt.');
       return;
     }
 
-    _showMessage(
-      'Critères validés. La recherche sera connectée à Supabase dans une prochaine étape.',
-    );
+    setState(() {
+      _isSearching = true;
+    });
+
+    try {
+      var latitude = _latitude;
+      var longitude = _longitude;
+      String? label;
+
+      if (latitude == null || longitude == null) {
+        final place = _placeController.text.trim();
+        final geocoded = await _geocodingService.geocode(place);
+
+        if (geocoded == null) {
+          _showMessage('Lieu introuvable : « $place ». Essayez une autre ville.');
+          return;
+        }
+
+        latitude = geocoded.latitude;
+        longitude = geocoded.longitude;
+        label = place;
+      }
+
+      final activities = await _repository.search(
+        SearchCriteria(
+          latitude: latitude,
+          longitude: longitude,
+          radiusKm: _radiusKm,
+          categories: _interests,
+          accessibility: _selectedAccessibility.toList(),
+        ),
+      );
+
+      if (!mounted) {
+        return;
+      }
+
+      if (activities.isEmpty) {
+        _showMessage(
+          'Aucune activité trouvée. Élargissez le rayon ou retirez un critère.',
+        );
+        return;
+      }
+
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => MapPage(
+            activities: activities,
+            searchCenter: LatLng(latitude!, longitude!),
+            searchLabel: label,
+          ),
+        ),
+      );
+    } on GeocodingException {
+      _showMessage('Le service de recherche de lieux est indisponible.');
+    } on ActivitySearchException {
+      _showMessage('La recherche a échoué. Vérifiez votre connexion.');
+    } on TimeoutException {
+      _showMessage('La recherche prend trop de temps. Réessayez.');
+    } catch (_) {
+      _showMessage('Une erreur est survenue pendant la recherche.');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSearching = false;
+        });
+      }
+    }
   }
 
   void _showMessage(String message) {
@@ -302,7 +386,7 @@ class _SearchPageState extends State<SearchPage> {
                       controller: _customInterestsController,
                       decoration: const InputDecoration(
                         labelText: 'Autres centres d’intérêt',
-                        hintText: 'Ex. photographie, trains, jardins japonais…',
+                        hintText: 'Séparés par des virgules, ex. photographie, trains',
                         border: OutlineInputBorder(),
                       ),
                       maxLines: 2,
@@ -338,8 +422,14 @@ class _SearchPageState extends State<SearchPage> {
                     ),
                     const SizedBox(height: 32),
                     FilledButton.icon(
-                      onPressed: _submit,
-                      icon: const Icon(Icons.search),
+                      onPressed: _isSearching ? null : _submit,
+                      icon: _isSearching
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.search),
                       label: const Padding(
                         padding: EdgeInsets.symmetric(vertical: 14),
                         child: Text('Rechercher des activités'),
